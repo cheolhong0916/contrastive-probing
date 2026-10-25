@@ -1046,41 +1046,28 @@ def compute_delta_similarity_matrix(records: List[dict], layer: int) -> Optional
 
 
 def compute_vd_ei_per_layer(records: List[dict], target_layers: List[int]) -> Dict[int, float]:
-    """Per-layer VD-Entanglement Index.
+    """Per-layer VD-Entanglement Index (Eq. 3).
 
-    For each layer, compute cosine(mean_delta_vertical, mean_delta_distance)
-    after sign-correcting each group's deltas onto its canonical direction
-    (e.g. flip Δ for samples whose category is `below` so they align with the
-    canonical `above` direction before averaging). Without this flip the group
-    mean cancels to ~0 and the cosine becomes meaningless noise.
+    With μ_c the mean delta of category c (the same vectors as the 6×6 matrix):
 
-    Reference implementation: rb/R3_M3_refspatial_rgb_finetune/watch_400k.sh
-        d[c == opp] = -d[c == opp]      # sign-correct
-        means[grp]  = d.mean(axis=0)
-        vdei        = dot(mv, md) / (||mv|| * ||md||)
+        VD-EI = 1/4 [ cos(μ_above, μ_far) + cos(μ_below, μ_close)
+                    − cos(μ_above, μ_close) − cos(μ_below, μ_far) ]
 
-    Returns a {layer_idx: vdei} dict; layers missing either group are skipped.
+    Returns a {layer_idx: vdei} dict; layers missing any of the four
+    categories are skipped.
     """
+    cos = lambda a, b: float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
     out: Dict[int, float] = {}
     for layer in target_layers:
-        means = {}
-        for group in ('vertical', 'distance'):
-            canon = CANONICAL_CATEGORIES[group]
-            opp   = OPPOSITE_MAP[canon]
-            deltas = []
-            for r in records:
-                if r['group'] != group or layer not in r['delta']:
-                    continue
-                d = r['delta'][layer]
-                if r['category'] == opp:
-                    d = -d
-                deltas.append(d)
+        mu = {}
+        for cat in ('above', 'below', 'far', 'close'):
+            deltas = [r['delta'][layer] for r in records
+                      if r['category'] == cat and layer in r['delta']]
             if deltas:
-                means[group] = np.mean(deltas, axis=0)
-        if 'vertical' in means and 'distance' in means:
-            v, d = means['vertical'], means['distance']
-            denom = (np.linalg.norm(v) * np.linalg.norm(d) + 1e-12)
-            out[layer] = float(np.dot(v, d) / denom)
+                mu[cat] = np.mean(deltas, axis=0)
+        if len(mu) == 4:
+            out[layer] = 0.25 * (cos(mu['above'], mu['far']) + cos(mu['below'], mu['close'])
+                                 - cos(mu['above'], mu['close']) - cos(mu['below'], mu['far']))
     return out
 
 
@@ -1092,28 +1079,19 @@ def compute_vd_ei_per_layer_from_npz(npz_path: str) -> Dict[int, float]:
         return {}
     data = np.load(npz_path, allow_pickle=True)
     layers = sorted({int(k.split('_L')[1]) for k in data.files if k.startswith('delta_L')})
+    cos = lambda a, b: float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
     out: Dict[int, float] = {}
     for L in layers:
-        dkey, ckey, gkey = f'delta_L{L}', f'categories_L{L}', f'groups_L{L}'
-        if not (dkey in data.files and ckey in data.files and gkey in data.files):
+        dkey, ckey = f'delta_L{L}', f'categories_L{L}'
+        if not (dkey in data.files and ckey in data.files):
             continue
         delta = data[dkey].astype(np.float32)
         cats  = data[ckey]
-        grps  = data[gkey]
-        means = {}
-        for group in ('vertical', 'distance'):
-            canon = CANONICAL_CATEGORIES[group]
-            opp   = OPPOSITE_MAP[canon]
-            mask  = (grps == group)
-            d = delta[mask].copy()
-            c = cats[mask]
-            d[c == opp] = -d[c == opp]
-            if len(d):
-                means[group] = d.mean(axis=0)
-        if 'vertical' in means and 'distance' in means:
-            v, d = means['vertical'], means['distance']
-            denom = (np.linalg.norm(v) * np.linalg.norm(d) + 1e-12)
-            out[L] = float(np.dot(v, d) / denom)
+        mu = {c: delta[cats == c].mean(axis=0)
+              for c in ('above', 'below', 'far', 'close') if (cats == c).any()}
+        if len(mu) == 4:
+            out[L] = 0.25 * (cos(mu['above'], mu['far']) + cos(mu['below'], mu['close'])
+                             - cos(mu['above'], mu['close']) - cos(mu['below'], mu['far']))
     return out
 
 
